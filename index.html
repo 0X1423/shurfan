@@ -168,6 +168,11 @@ tr.bar td{background:#3B3128;color:#fff;font-weight:700;border-block:2px solid #
 .terms div{padding:8px}.terms small,.band2 small{display:block;font-family:Georgia,serif;font-weight:400;font-size:10px}
 .pnotes{margin-top:14px;font-size:12.5px}.pnotes p{margin:2px 0}
 .pf{margin-top:auto;border-top:1px solid #A08E78;padding-top:6px;text-align:center;font-size:11px}
+/* tighter layout, switched on only when the quotation would run past one A4 page */
+#paper.cmp{padding:30px 40px 24px}#paper.cmp .ph{padding-bottom:8px}#paper.cmp .pc{margin-top:2px}
+#paper.cmp .pill{margin:10px auto 2px;font-size:20px;padding:3px}#paper.cmp .sub,#paper.cmp .meta{margin-bottom:8px}
+#paper.cmp td.img img{max-width:56px;max-height:48px}#paper.cmp table.q td{padding:3px 6px}#paper.cmp tr.bar td{padding:3px;font-size:12px}
+#paper.cmp td.desc{font-size:11px}#paper.cmp .tot div{padding:6px}#paper.cmp .band2,#paper.cmp .terms div{padding:5px}#paper.cmp .pnotes{margin-top:8px}
 .empty{padding:28px;text-align:center;color:#888;border:1px dashed #ccc}
 </style>
 
@@ -445,6 +450,12 @@ function renderPaper() {
     if (o) { if (o.gen === gen) el.innerHTML = o.html; else delete overrides[k]; }
   });
   $('clearFree').hidden = !Object.keys(overrides).length || free;
+  fitPaper();
+  pp.querySelectorAll('img').forEach(im => { if (!im.complete) im.addEventListener('load', fitPaper, {once: true}); });
+}
+function fitPaper() {
+  const pp = $('paper'); pp.classList.remove('cmp');
+  if (pp.scrollHeight > 1124) pp.classList.add('cmp');
 }
 function captureFree() {
   const pp = $('paper'), seen = new Set();
@@ -685,11 +696,11 @@ $('tbTable').addEventListener('click', () => {
 });
 
 // ---------- PDF ----------
-async function drawPage(src) {
+async function drawPage(src, extraCss = '', scale = 2) {
   // Draw one page through an SVG foreignObject, so the browser shapes the Arabic text
   // and nothing depends on where the page is scrolled or how wide the window is.
   const W = 794, H = Math.max(1123, src.offsetHeight);
-  const css = [...document.querySelectorAll('style')].map(s => s.textContent).join('\n');
+  const css = [...document.querySelectorAll('style')].map(s => s.textContent).join('\n') + extraCss;
   const clone = src.cloneNode(true); clone.style.boxShadow = 'none'; clone.style.margin = '0'; clone.classList.remove('free');
   clone.removeAttribute('contenteditable'); clone.querySelectorAll('[contenteditable]').forEach(x => x.removeAttribute('contenteditable'));
   clone.querySelectorAll('.pbody').forEach(x => { if (!x.textContent.trim() && !x.querySelector('img,table')) x.innerHTML = '&nbsp;'; });
@@ -703,11 +714,40 @@ async function drawPage(src) {
     const u = URL.createObjectURL(new Blob([svg], {type: 'image/svg+xml'}));
     try { img = await load(u); } finally { setTimeout(() => URL.revokeObjectURL(u), 5000); }
   }
-  const scale = 2, canvas = document.createElement('canvas');
+  const canvas = document.createElement('canvas');
   canvas.width = W * scale; canvas.height = H * scale;
   const ctx = canvas.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.scale(scale, scale); ctx.drawImage(img, 0, 0, W, H);
   return {canvas, H};
+}
+// Where a tall page may be cut: the page is drawn a second time with every product (row + name bar) filled in solid,
+// then a cut is only allowed on a pixel line that is blank across the page, i.e. between products, boxes or text lines.
+// Measuring the drawing itself (not the screen) matters: the PDF drawing can use different fonts than the screen.
+const MASK_CSS = `tbody[data-r] td{background:#000!important;color:#000!important;border-inline-color:#000!important}
+tbody[data-r] img{visibility:hidden} tbody[data-r] tr.bar td{border-top-color:#000!important}`;
+function blankRows(canvas) {
+  const W = canvas.width, H = canvas.height, d = canvas.getContext('2d').getImageData(0, 0, W, H).data;
+  const x0 = Math.round(W * 0.05), x1 = Math.round(W * 0.95), ok = new Uint8Array(H);
+  for (let y = 0; y < H; y++) {
+    let white = 0;
+    for (let x = x0, o = (y * W + x0) * 4; x < x1; x++, o += 4) if (d[o] > 235 && d[o + 1] > 235 && d[o + 2] > 235) white++;
+    ok[y] = white >= (x1 - x0) * 0.97 ? 1 : 0;
+  }
+  return ok;
+}
+function breaksOf(ok, H) {
+  const PAD = 40, slices = [];
+  let start = 0, room = 1123;
+  while (start < H) {
+    let end = start + room;
+    if (end >= H) { slices.push([start, H]); break; }
+    for (let y = end; y > start + 150; y--) if (ok[y]) { end = y; break; }
+    slices.push([start, end]);
+    let more = false; for (let y = end + 1; y < H; y++) if (!ok[y]) { more = true; break; }
+    if (!more) break; // nothing left but empty space
+    start = end; room = 1123 - 2 * PAD;
+  }
+  return slices;
 }
 async function makePdf() {
   syncPages();
@@ -716,16 +756,16 @@ async function makePdf() {
   let first = true;
   for (const el of els) {
     const {canvas, H} = await drawPage(el);
-    // a page taller than A4 is split over several PDF pages
-    for (let y = 0; y < H; y += 1123) {
-      const h = Math.min(1123, H - y);
+    // a page taller than A4 is split over several PDF pages, only between whole rows and blocks
+    const slices = H > 1124 ? breaksOf(blankRows((await drawPage(el, MASK_CSS, 1)).canvas), H) : [[0, Math.min(H, 1123)]];
+    slices.forEach(([y0, y1], i) => {
+      const h = y1 - y0, off = i ? 40 : 0;
       const part = document.createElement('canvas'); part.width = canvas.width; part.height = 1123 * 2;
       const c = part.getContext('2d'); c.fillStyle = '#fff'; c.fillRect(0, 0, part.width, part.height);
-      c.drawImage(canvas, 0, y * 2, canvas.width, h * 2, 0, 0, canvas.width, h * 2);
+      c.drawImage(canvas, 0, y0 * 2, canvas.width, h * 2, 0, off * 2, canvas.width, h * 2);
       if (!first) pdf.addPage([794, 1123]); first = false;
       pdf.addImage(part.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, 794, 1123);
-      if (H - y - 1123 < 40) break; // ignore a sliver of empty space at the bottom
-    }
+    });
   }
   return pdf;
 }
